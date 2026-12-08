@@ -39,6 +39,10 @@ add_custom_target(download_geopotential_artifacts DEPENDS "${SHG_GEOPOTENTIAL_AR
 include_directories(include)
 file(GLOB SHG_SRC "src/*.cpp")
 add_library(SHG SHARED src/SHG.cpp)
+if(WIN32)
+	set_target_properties(SHG PROPERTIES WINDOWS_EXPORT_ALL_SYMBOLS ON)
+	target_compile_definitions(SHG PUBLIC _USE_MATH_DEFINES)
+endif()
 target_include_directories(SHG
 	PUBLIC
 		$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>

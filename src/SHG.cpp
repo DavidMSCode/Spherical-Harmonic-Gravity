@@ -52,8 +52,14 @@
 #include <cctype>
 #include <cstdlib>
 #include <filesystem>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
 #include <dlfcn.h>
-#include <unistd.h> // for getcwd
+#endif
 
 #include "SHG.hpp"
 
@@ -95,6 +101,36 @@ namespace SHG
         return nullptr;
     }
 
+    static std::filesystem::path loaded_library_path()
+    {
+#ifdef _WIN32
+        HMODULE module = nullptr;
+        if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                                GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                reinterpret_cast<LPCWSTR>(&g_workspace_enabled), &module))
+            return {};
+
+        std::wstring path(MAX_PATH, L'\0');
+        for (;;)
+        {
+            const DWORD length = GetModuleFileNameW(module, path.data(), static_cast<DWORD>(path.size()));
+            if (length == 0)
+                return {};
+            if (length < path.size())
+            {
+                path.resize(length);
+                return std::filesystem::path(path);
+            }
+            path.resize(path.size() * 2);
+        }
+#else
+        Dl_info info{};
+        if (dladdr(reinterpret_cast<const void*>(&g_workspace_enabled), &info) != 0 && info.dli_fname != nullptr)
+            return std::filesystem::path(info.dli_fname);
+        return {};
+#endif
+    }
+
     static std::string resolve_model_bins_directory()
     {
         if (!g_model_bins_directory_override.empty())
@@ -107,16 +143,12 @@ namespace SHG
         }
 
         // Prefer the installed package location derived from the shared library path.
-        Dl_info info{};
-        if (dladdr(reinterpret_cast<const void*>(&g_workspace_enabled), &info) != 0 && info.dli_fname != nullptr)
+        const auto lib_path = loaded_library_path();
+        if (!lib_path.empty())
         {
-            std::filesystem::path lib_path(info.dli_fname);
-            if (!lib_path.empty())
-            {
-                const std::filesystem::path installed_bin_dir = lib_path.parent_path().parent_path() / "share" / "SHG" / "geopotential_bins" / "bin";
-                if (std::filesystem::exists(installed_bin_dir / "models.json"))
-                    return installed_bin_dir.string();
-            }
+            const auto installed_bin_dir = lib_path.parent_path().parent_path() / "share" / "SHG" / "geopotential_bins" / "bin";
+            if (std::filesystem::exists(installed_bin_dir / "models.json"))
+                return installed_bin_dir.string();
         }
 
         const char *candidates[] = {
@@ -137,7 +169,7 @@ namespace SHG
 
     static std::string resolve_model_bin_path(const std::string &model_id)
     {
-        return std::filesystem::path(resolve_model_bins_directory()) / (model_id + ".bin");
+        return (std::filesystem::path(resolve_model_bins_directory()) / (model_id + ".bin")).string();
     }
 
     static void load_model_coefficients_from_flat(const std::vector<double> &flat,
