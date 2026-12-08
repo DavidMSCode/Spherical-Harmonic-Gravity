@@ -39,6 +39,25 @@ bool nearly_equal_machine(double a, double b, double ulps = kMachineUlps) {
 int main() {
     SHG::set_coefficient_loading_verbose(false);
 
+    // A degree-two term below the precision of the full radial acceleration
+    // must still appear in the perturbing acceleration.
+    using FloatAcceleration = std::array<float, 3>;
+    std::vector<std::vector<float>> C(3, std::vector<float>(1, 0.0f));
+    const std::vector<std::vector<float>> S = C;
+    C[2][0] = 1e-10f;
+    const float expected = 1.5f * std::sqrt(5.0f) * C[2][0];
+    for (const bool workspace : {false, true}) {
+        SHG::set_workspace_enabled(workspace);
+        const auto perturbation = SHG::perturbing_acceleration<FloatAcceleration>(
+            1.0f, 0.0f, 0.0f, 2, 0, C, S, 1.0f, 1.0f);
+        const auto zero = SHG::perturbing_acceleration<FloatAcceleration>(
+            1.0f, 0.0f, 0.0f, 1, 0, C, S, 1.0f, 1.0f);
+        if (std::abs(perturbation[0] - expected) > 1e-16f || zero != FloatAcceleration{}) {
+            std::cerr << "[FAIL] float perturbing acceleration with workspace=" << workspace << std::endl;
+            return 1;
+        }
+    }
+
     const std::vector<Case> cases = {
         {6378137.0, 0.0, 0.0, 180},
         {6378237.0, 38.9072, -77.0369, 360},
@@ -73,6 +92,21 @@ int main() {
 
         const std::array<double, 3> g_model = SHG::acceleration(model, tc.r_m, phi, lambda, degree, order);
         const double u_model = SHG::potential(model, tc.r_m, phi, lambda, degree, order);
+
+        const auto central = SHG::acceleration(model, tc.r_m, phi, lambda, 0, 0);
+        const auto perturbation = SHG::perturbing_acceleration(model, tc.r_m, phi, lambda, degree, order);
+        const auto by_id = SHG::perturbing_acceleration("EGM2008", tc.r_m, phi, lambda, degree, order);
+        // Starting the full radial sum at one rounds each small harmonic term
+        // differently from accumulating the perturbation separately.
+        constexpr double reconstruction_tolerance = 1e-10; // m/s^2
+        for (std::size_t axis = 0; axis < perturbation.size(); ++axis) {
+            const double error = std::abs((central[axis] + perturbation[axis]) - g_model[axis]);
+            if (!(error <= reconstruction_tolerance) || perturbation[axis] != by_id[axis]) {
+                ++failures;
+                std::cerr << "[FAIL] perturbing acceleration at latitude " << tc.phi_deg
+                          << " degree " << degree << " axis " << axis << " error " << error << std::endl;
+            }
+        }
 
         const std::array<double, 3> g_explicit = SHG::g_EGM2008(tc.r_m, phi, lambda, tc.degree);
         const double u_explicit = SHG::U_EGM2008(tc.r_m, phi, lambda, tc.degree);

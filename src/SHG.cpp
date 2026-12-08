@@ -52,6 +52,8 @@
 #include <cctype>
 #include <cstdlib>
 #include <filesystem>
+#include <list>
+#include <mutex>
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -203,7 +205,8 @@ namespace SHG
         return std::min(requested, available);
     }
 
-    static std::vector<SHGModel> g_model_cache;
+    static std::list<SHGModel> g_model_cache;
+    static std::mutex g_model_cache_mutex;
 
     // Reads a block of coefficients from (0,0) to (l,m) from the binary file
     // Returns true if successful, false otherwise
@@ -314,17 +317,8 @@ namespace SHG
         return ids;
     }
 
-    SHGModel get_model(const std::string& model_id, bool cache)
+    static SHGModel load_model(const std::string& model_id)
     {
-        if (cache)
-        {
-            for (const auto &cached : g_model_cache)
-            {
-                if (cached.id == model_id)
-                    return cached;
-            }
-        }
-
         const ModelSpec *spec = find_model_spec(model_id);
         if (!spec)
             throw std::runtime_error("Unknown geopotential model id: " + model_id);
@@ -349,20 +343,26 @@ namespace SHG
         model.gm = gm;
         model.reference_radius = ref_rad;
 
-        if (cache)
-        {
-            for (auto &cached : g_model_cache)
-            {
-                if (cached.id == model_id)
-                {
-                    cached = model;
-                    return model;
-                }
-            }
-            g_model_cache.push_back(model);
-        }
-
         return model;
+    }
+
+    static const SHGModel& cached_model(const std::string& model_id)
+    {
+        std::lock_guard<std::mutex> lock(g_model_cache_mutex);
+        for (const auto& model : g_model_cache)
+        {
+            if (model.id == model_id)
+                return model;
+        }
+        // Entries are immutable and list insertion preserves existing references.
+        return g_model_cache.emplace_back(load_model(model_id));
+    }
+
+    SHGModel get_model(const std::string& model_id, bool cache)
+    {
+        if (cache)
+            return cached_model(model_id);
+        return load_model(model_id);
     }
 
     std::string default_model_for_body(const std::string& body)
@@ -413,16 +413,32 @@ namespace SHG
         return g<std::array<double, 3>>(r, phi, lambda, degree, order, model.C, model.S, model.reference_radius, model.gm);
     }
 
+    std::array<double, 3> perturbing_acceleration(const SHGModel& model, double r, double phi, double lambda, int l_max, int m_max)
+    {
+        const int degree = clamp_degree_order(l_max, model.l_max);
+        const int order = clamp_degree_order(m_max, model.m_max);
+        return perturbing_acceleration<std::array<double, 3>>(r, phi, lambda, degree, order, model.C, model.S, model.reference_radius, model.gm);
+    }
+
     double potential(const std::string& model_id, double r, double phi, double lambda, int l_max, int m_max, bool cache)
     {
-        SHGModel model = get_model(model_id, cache);
-        return potential(model, r, phi, lambda, l_max, m_max);
+        if (cache)
+            return potential(cached_model(model_id), r, phi, lambda, l_max, m_max);
+        return potential(load_model(model_id), r, phi, lambda, l_max, m_max);
     }
 
     std::array<double, 3> acceleration(const std::string& model_id, double r, double phi, double lambda, int l_max, int m_max, bool cache)
     {
-        SHGModel model = get_model(model_id, cache);
-        return acceleration(model, r, phi, lambda, l_max, m_max);
+        if (cache)
+            return acceleration(cached_model(model_id), r, phi, lambda, l_max, m_max);
+        return acceleration(load_model(model_id), r, phi, lambda, l_max, m_max);
+    }
+
+    std::array<double, 3> perturbing_acceleration(const std::string& model_id, double r, double phi, double lambda, int l_max, int m_max, bool cache)
+    {
+        if (cache)
+            return perturbing_acceleration(cached_model(model_id), r, phi, lambda, l_max, m_max);
+        return perturbing_acceleration(load_model(model_id), r, phi, lambda, l_max, m_max);
     }
 
     // Reads only the C and S coefficients for a specific (l, m) from the binary file
@@ -492,63 +508,7 @@ namespace SHG
     // P(l,m) = sqrt((2l+1)/(l-m)(l+m))*[sqrt(2l-1)*sin(phi)*P(l-1,m) - sqrt((l-1+m)(l-1-m)/(2l-3))*P(l-2,m)]
     void Plm_bar_inplace(int l_max, int m_max, double phi, std::vector<std::vector<double>>& P)
     {
-        // Warning about numerical stability for high orders
-        static bool high_order_warning_shown = false;
-        if ((m_max > 1900 || l_max > 1900) && !high_order_warning_shown) {
-            std::cerr << "WARNING: Computing normalized Associated Legendre Functions (ALFs) with degree/order > 1900." << std::endl;
-            std::cerr << "         Results may be numerically unstable. Consider limiting computations to" << std::endl;
-            std::cerr << "         degree/order ≤ 1900 for reliable results." << std::endl;
-            high_order_warning_shown = true;
-        }
-        
-        // theta = colatitude
-        const double theta = M_PI_2 - phi;
-        const double u = std::sin(theta);
-        const double t = std::cos(theta);
-
-        if (m_max > l_max)
-            m_max = l_max;
-        if (l_max < 0 || m_max < 0) {
-            P.clear();
-            return;
-        }
-
-        // P[n][m]
-        P.assign(l_max + 1, std::vector<double>(m_max + 1, 0.0));
-
-        // sectoral seeds
-        P[0][0] = 1.0;
-        if (l_max >= 1 && m_max >= 1)
-        {
-            P[1][1] = std::sqrt(3.0) * u;
-        }
-        for (int l = 2; l <= l_max && l <= m_max; ++l)
-        {
-            P[l][l] = std::sqrt((2.0 * l + 1.0) / (2.0 * l)) * u * P[l - 1][l - 1];
-        }
-
-        // columns (fixed m), increasing degree l
-        for (int m = 0; m <= m_max; ++m)
-        {
-            if (m == 0 && l_max >= 1)
-            {
-                // first off-diagonal for m=0 is covered by general case below (l=m+1)
-            }
-            // explicit first off-diagonal: P[m+1][m] = sqrt(2m+3)*t*P[m][m]
-            if (m + 1 <= l_max)
-            {
-                P[m + 1][m] = std::sqrt(2.0 * m + 3.0) * t * P[m][m];
-            }
-            for (int l = m + 2; l <= l_max; ++l)
-            {
-                // fully-normalized coefficients (force floating-point!)
-                const double anm = std::sqrt(((2.0 * l - 1.0) * (2.0 * l + 1.0)) / ((l - m) * (l + m)));
-                const double bnm = std::sqrt(((2.0 * l + 1.0) * (l + m - 1.0) * (l - m - 1.0)) /
-                                             ((l - m) * (l + m) * (2.0 * l - 3.0)));
-                P[l][m] = anm * t * P[l - 1][m] - bnm * P[l - 2][m];
-            }
-        }
-
+        detail::prepare_legendre(l_max, m_max, phi, P);
     }
 
     std::vector<std::vector<double>> Plm_bar(int l_max, int m_max, double phi)
@@ -560,94 +520,14 @@ namespace SHG
 
     void Plm_bar_flat_inplace(int l_max, int m_max, double phi, std::vector<double>& P_flat)
     {
-        // Warning about numerical stability for high orders
-        static bool high_order_warning_shown = false;
-        if ((m_max > 1900 || l_max > 1900) && !high_order_warning_shown) {
-            std::cerr << "WARNING: Computing normalized Associated Legendre Functions (ALFs) with degree/order > 1900." << std::endl;
-            std::cerr << "         Results may be numerically unstable. Consider limiting computations to" << std::endl;
-            std::cerr << "         degree/order ≤ 1900 for reliable results." << std::endl;
-            high_order_warning_shown = true;
-        }
-
-        // theta = colatitude
-        const double theta = M_PI_2 - phi;
-        const double u = std::sin(theta);
-        const double t = std::cos(theta);
-
-        if (m_max > l_max)
-            m_max = l_max;
-        if (l_max < 0 || m_max < 0) {
-            P_flat.clear();
-            return;
-        }
-
-        const int cols = m_max + 1;
-        const size_t needed = static_cast<size_t>(l_max + 1) * static_cast<size_t>(cols);
-
-        if (P_flat.size() != needed) {
-            P_flat.resize(needed);
-        }
-
-        auto idx = [cols](int l, int m) -> size_t {
-            return static_cast<size_t>(l) * static_cast<size_t>(cols) + static_cast<size_t>(m);
-        };
-
-        // sectoral seeds
-        P_flat[idx(0, 0)] = 1.0;
-        if (l_max >= 1 && m_max >= 1)
-        {
-            P_flat[idx(1, 1)] = std::sqrt(3.0) * u;
-        }
-        for (int l = 2; l <= l_max && l <= m_max; ++l)
-        {
-            P_flat[idx(l, l)] = std::sqrt((2.0 * l + 1.0) / (2.0 * l)) * u * P_flat[idx(l - 1, l - 1)];
-        }
-
-        // columns (fixed m), increasing degree l
-        for (int m = 0; m <= m_max; ++m)
-        {
-            if (m + 1 <= l_max)
-            {
-                P_flat[idx(m + 1, m)] = std::sqrt(2.0 * m + 3.0) * t * P_flat[idx(m, m)];
-            }
-            for (int l = m + 2; l <= l_max; ++l)
-            {
-                const double anm = std::sqrt(((2.0 * l - 1.0) * (2.0 * l + 1.0)) / ((l - m) * (l + m)));
-                const double bnm = std::sqrt(((2.0 * l + 1.0) * (l + m - 1.0) * (l - m - 1.0)) /
-                                             ((l - m) * (l + m) * (2.0 * l - 3.0)));
-                P_flat[idx(l, m)] = anm * t * P_flat[idx(l - 1, m)] - bnm * P_flat[idx(l - 2, m)];
-            }
-        }
-
-        // Ensure superdiagonal terms are zero for derivative access in acceleration path:
-        // g(...) uses P[l][m+1], so when m=l we need P[l][l+1] = 0 each call.
-        const int superdiag_max_l = std::min(l_max, m_max - 1);
-        for (int l = 0; l <= superdiag_max_l; ++l)
-        {
-            P_flat[idx(l, l + 1)] = 0.0;
-        }
+        detail::prepare_legendre(l_max, m_max, phi, P_flat);
     }
 
     // Recursive tangent function to compute mTan(phi) = (m-1)Tan(phi) + Tan(phi).
     // returns a vector of size m_max+1 where the index corresponds to m
     void recursive_tangent_inplace(int m_max, double phi, std::vector<double>& mTan)
     {
-        const size_t needed = static_cast<size_t>(m_max + 1);
-
-        if (mTan.size() != needed) {
-            mTan.resize(needed);
-        }
-        std::fill(mTan.begin(), mTan.end(), 0.0);
-
-        mTan[0] = 0.0; // 0*Tan(phi) = 0
-        if (m_max >= 1)
-        {
-            mTan[1] = tan(phi); // Tan(1*phi) = tan(phi)
-        }
-        for (int m = 2; m <= m_max; ++m)
-        {
-            mTan[m] = mTan[m - 1] + mTan[1];
-        }
+        detail::prepare_tangent(m_max, phi, mTan);
     }
 
     std::vector<double> recursive_tangent(int m_max, double phi)
@@ -662,30 +542,7 @@ namespace SHG
     //  COS(m*lambda) = 2*COS(lambda)*COS((m-1)*lambda) - COS((m-2)*lambda)
     void recursive_sine_cosine_inplace(int m_max, double lambda, std::vector<double>& sinL, std::vector<double>& cosL)
     {
-        const size_t needed = static_cast<size_t>(m_max + 1);
-
-        if (sinL.size() != needed) {
-            sinL.resize(needed);
-        }
-        if (cosL.size() != needed) {
-            cosL.resize(needed);
-        }
-        std::fill(sinL.begin(), sinL.end(), 0.0);
-        std::fill(cosL.begin(), cosL.end(), 0.0);
-
-        sinL[0] = 0.0; // sin(0*lambda) = 0
-        cosL[0] = 1.0; // cos(0*lambda) = 1
-
-        if (m_max >= 1)
-        {
-            sinL[1] = sin(lambda); // sin(1*lambda) = sin(lambda
-            cosL[1] = cos(lambda); // cos(1*lambda) = cos(lambda)
-        }
-        for (int m = 2; m <= m_max; ++m)
-        {
-            sinL[m] = 2 * cosL[1] * sinL[m - 1] - sinL[m - 2];
-            cosL[m] = 2 * cosL[1] * cosL[m - 1] - cosL[m - 2];
-        }
+        detail::prepare_longitude(m_max, lambda, sinL, cosL);
     }
 
     std::pair<std::vector<double>, std::vector<double>> recursive_sine_cosine(int m_max, double lambda)
@@ -839,18 +696,7 @@ namespace SHG
     // Returns {radius, geocentric latitude (radians), longitude (radians)}
     std::array<double, 3> cartesian_to_geocentric(double x, double y, double z)
     {
-        double r = std::sqrt(x * x + y * y + z * z);
-        double phi_gc = std::asin(z / r); // geocentric latitude
-        double lambda = std::atan2(y, x); // longitude
-        if (lambda < 0)
-        {
-            lambda += 2 * M_PI; // Normalize to [0, 2π]
-        }
-        else if (lambda >= 2 * M_PI)
-        {
-            lambda -= 2 * M_PI; // Normalize to [0, 2π]
-        }
-        return {r, phi_gc, lambda};
+        return detail::to_geocentric(x, y, z);
     }
 
     // EGM2008-specific functions
@@ -961,7 +807,7 @@ namespace SHG
     {
         if (coefficient_path.empty() && can_use_artifact_egm2008_default_path())
         {
-            const SHGModel model = get_model("EGM2008");
+            const SHGModel& model = cached_model("EGM2008");
             const int degree = (max_degree > EGM2008_MAX_DEGREE) ? EGM2008_MAX_DEGREE : max_degree;
             return acceleration(model, r, phi, lambda, degree, degree);
         }
@@ -1005,7 +851,7 @@ namespace SHG
     {
         if (coefficient_path.empty() && can_use_artifact_egm2008_default_path())
         {
-            const SHGModel model = get_model("EGM2008");
+            const SHGModel& model = cached_model("EGM2008");
             const int degree = (max_degree > EGM2008_MAX_DEGREE) ? EGM2008_MAX_DEGREE : max_degree;
             const auto g_mps2 = acceleration(model, r * 1000.0, phi, lambda, degree, degree);
             return {g_mps2[0] / 1000.0, g_mps2[1] / 1000.0, g_mps2[2] / 1000.0};
@@ -1050,7 +896,7 @@ namespace SHG
     {
         if (coefficient_path.empty() && can_use_artifact_egm2008_default_path())
         {
-            const SHGModel model = get_model("EGM2008");
+            const SHGModel& model = cached_model("EGM2008");
             const int degree = (max_degree > EGM2008_MAX_DEGREE) ? EGM2008_MAX_DEGREE : max_degree;
             return potential(model, r, phi, lambda, degree, degree);
         }
@@ -1094,7 +940,7 @@ namespace SHG
     {
         if (coefficient_path.empty() && can_use_artifact_egm2008_default_path())
         {
-            const SHGModel model = get_model("EGM2008");
+            const SHGModel& model = cached_model("EGM2008");
             const int degree = (max_degree > EGM2008_MAX_DEGREE) ? EGM2008_MAX_DEGREE : max_degree;
             return potential(model, r * 1000.0, phi, lambda, degree, degree) / 1000000.0;
         }

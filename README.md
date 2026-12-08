@@ -67,6 +67,7 @@ The default functions for potential and acceleration take a model object as the 
 - `SHG::acceleration("EGM2008", r, phi, lambda)`
 - `SHG::potential(model, r, phi, lambda)`
 - `SHG::acceleration(model, r, phi, lambda)`
+- `SHG::perturbing_acceleration(model, r, phi, lambda)` sums degrees 2 and above directly for propagators that handle central gravity separately. It also accepts a model ID in place of `model`.
 
 Example:
 ```cpp

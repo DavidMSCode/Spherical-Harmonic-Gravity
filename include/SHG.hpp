@@ -21,9 +21,19 @@
 #include <array>
 #include <vector>
 #include <string>
+#include <type_traits>
 #include <utility> // for std::pair
 
 namespace SHG {
+    namespace detail {
+        template <typename T>
+        struct TypeIdentity { using type = T; };
+
+        template <typename T>
+        using NonDeduced = typename TypeIdentity<
+            std::conditional_t<std::is_integral_v<T>, double, T>>::type;
+    }
+
     
     // Physical constants and reference parameters
     
@@ -127,6 +137,11 @@ namespace SHG {
                                        int l_max = -1,
                                        int m_max = -1);
 
+    // Cartesian acceleration from harmonic degrees 2 through l_max, in model units.
+    std::array<double, 3> perturbing_acceleration(const SHGModel& model,
+                                                  double r, double phi, double lambda,
+                                                  int l_max = -1, int m_max = -1);
+
     /**
      * @brief Compute gravitational potential by model id.
      */
@@ -149,6 +164,11 @@ namespace SHG {
                                        int m_max = -1,
                                        bool cache = true);
     
+    std::array<double, 3> perturbing_acceleration(const std::string& model_id,
+                                                  double r, double phi, double lambda,
+                                                  int l_max = -1, int m_max = -1,
+                                                  bool cache = true);
+
     /**
      * @brief Reads a block (starting from 0,0) of spherical harmonic coefficients from a binary file.
      * @param filename The path to the binary file containing the coefficients.
@@ -269,15 +289,27 @@ namespace SHG {
      */
     bool read_EGM2008_coefficients_text(const std::string &filename, int l_max, int m_max, std::vector<std::vector<double>> &C, std::vector<std::vector<double>> &S);
     
-    template <typename T>
-    T g(double r, double phi, double lambda, int l_max, int m_max, const std::vector<std::vector<double>> &C, const std::vector<std::vector<double>> &S, double a, double GM);
+    // The radius (or x coordinate for Cartesian input) selects the computation scalar.
+    // Integral coordinates use double. Coefficients are converted to that scalar as needed.
+    template <typename T, typename Scalar, typename CScalar, typename SScalar>
+    T g(Scalar r, detail::NonDeduced<Scalar> phi, detail::NonDeduced<Scalar> lambda, int l_max, int m_max,
+        const std::vector<std::vector<CScalar>>& C, const std::vector<std::vector<SScalar>>& S,
+        detail::NonDeduced<Scalar> a, detail::NonDeduced<Scalar> GM);
+
+    // Sum the degree 2 and higher terms directly, omitting central gravity.
+    template <typename T, typename Scalar, typename CScalar, typename SScalar>
+    T perturbing_acceleration(Scalar r, detail::NonDeduced<Scalar> phi, detail::NonDeduced<Scalar> lambda, int l_max, int m_max,
+        const std::vector<std::vector<CScalar>>& C, const std::vector<std::vector<SScalar>>& S,
+        detail::NonDeduced<Scalar> a, detail::NonDeduced<Scalar> GM);
 
     double pot(double r, double phi, double lambda, int l_max, int m_max, const std::vector<std::vector<double>> &C, const std::vector<std::vector<double>> &S, double a, double GM);
 
     std::array<double, 3> cartesian_to_geocentric(double x, double y, double z);
 
-    template <typename T>
-    T gravitational_acceleration_from_cartesian(double x, double y, double z, int l_max, int m_max, const std::vector<std::vector<double>> &C, const std::vector<std::vector<double>> &S, double a, double GM);
+    template <typename T, typename Scalar, typename CScalar, typename SScalar>
+    T gravitational_acceleration_from_cartesian(Scalar x, detail::NonDeduced<Scalar> y, detail::NonDeduced<Scalar> z, int l_max, int m_max,
+        const std::vector<std::vector<CScalar>>& C, const std::vector<std::vector<SScalar>>& S,
+        detail::NonDeduced<Scalar> a, detail::NonDeduced<Scalar> GM);
 
     // EGM2008-specific functions
     /**
